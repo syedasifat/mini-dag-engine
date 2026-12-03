@@ -104,6 +104,8 @@ class Worker:
         w = self.s.worker_name
         lease = (self.s.lease_ms,) if self.s.fix_lease else ()
         if self.s.fix_atomic_claim:
+            if self.hooks.before_atomic_claim:
+                await self.hooks.before_atomic_claim()
             won = await self.work.fetchrow(self._atomic_sql, w, *lease)
             return Claim(won["run_id"], won["task_id"], won["fence"]) if won else None
         row = await self.work.fetchrow(CLAIM_SELECT)

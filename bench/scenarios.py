@@ -65,7 +65,7 @@ SCENARIOS: list[Scenario] = [
         task_ms=30,
         old_rows=0,
         faults=[Fault(0.5 * t, "kill") for t in range(1, 9)],
-        measures=["stuck", "executions_per_task", "dag_latency_s"],
+        measures=["stuck", "executions_per_task"],
     ),
     Scenario(
         key=3,
@@ -100,12 +100,12 @@ SCENARIOS: list[Scenario] = [
         workers=16,
         task_ms=10,
         old_rows=0,
-        measures=["stuck", "wrong_order_starts"],
+        measures=["stuck", "executions_per_task"],
     ),
     Scenario(
         key=5,
-        problem="The claim scans the whole table",
-        fix="Partial index and LISTEN/NOTIFY",
+        problem="The claim and the lease sweep scan the whole table",
+        fix="Partial indexes on the ready and running tasks",
         switch="FIX_READY_INDEX",
         base={
             "FIX_ATOMIC_CLAIM": ON,

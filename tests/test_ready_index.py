@@ -17,8 +17,8 @@ async def test_claim_uses_the_partial_index(conn):
     assert "tasks_ready_idx" in plan
 
 
-@pytest.mark.parametrize("fix, max_wait", [(False, 3.0), (True, 0.2)])
-async def test_idle_worker_wakes_on_new_task(conn, settings, fix, max_wait):
+@pytest.mark.parametrize("fix, min_wait, max_wait", [(False, 1.5, 3.0), (True, 0.0, 0.2)])
+async def test_idle_worker_wakes_on_new_task(conn, settings, fix, min_wait, max_wait):
     s = settings(fix_atomic_claim=True, fix_ready_index=fix, poll_ms=2000, task_ms=1)
     w = Worker(s)
     await w.start()
@@ -29,7 +29,8 @@ async def test_idle_worker_wakes_on_new_task(conn, settings, fix, max_wait):
     t0 = time.monotonic()
     while await conn.fetchval("SELECT state FROM tasks WHERE run_id = $1", run_id) != "done":
         await asyncio.sleep(0.01)
-    assert time.monotonic() - t0 < max_wait
+    waited = time.monotonic() - t0
+    assert min_wait <= waited < max_wait
     stop.set()
     await runner
     await w.close()
@@ -41,8 +42,11 @@ async def test_missed_notification_falls_back_to_poll(conn, settings):
     await w.start()
     stop = asyncio.Event()
     runner = asyncio.create_task(w.run(stop))
+    await asyncio.sleep(0.1)
     await submit(conn, chain(1, seed=1), notify=False)
-    await asyncio.sleep(0.6)
+    await asyncio.sleep(0.1)
+    assert await conn.fetchval("SELECT state FROM tasks") == "ready"
+    await asyncio.sleep(0.4)
     assert await conn.fetchval("SELECT state FROM tasks") == "done"
     stop.set()
     await runner

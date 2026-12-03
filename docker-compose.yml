@@ -19,6 +19,7 @@ services:
       context: .
       dockerfile: Dockerfile.bench
     profiles: ["bench"]
+    user: "${UID:-1000}:${GID:-1000}"
     depends_on:
       pg:
         condition: service_healthy

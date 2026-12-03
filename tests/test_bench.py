@@ -1,6 +1,7 @@
 import pytest
 
 from bench.report import RunResult, cell, replace_readme_table
+from bench.run import decide_end
 from bench.scenarios import SCENARIOS
 
 
@@ -55,3 +56,12 @@ def test_every_scenario_turns_on_only_the_other_fixes():
     for s in SCENARIOS:
         assert s.switch not in s.base
     assert len(SCENARIOS) == 5
+
+
+def test_decide_end():
+    assert decide_end(10, 10, 1.0, 0.0, faults_left=3, paused=1) == "done"
+    assert decide_end(5, 10, 3.0, 0.0, faults_left=0, paused=0) is None
+    assert decide_end(5, 10, 5.0, 0.0, faults_left=0, paused=0) == "stalled"
+    assert decide_end(5, 10, 9.0, 0.0, faults_left=1, paused=0) is None
+    assert decide_end(5, 10, 9.0, 0.0, faults_left=0, paused=1) is None
+    assert decide_end(5, 10, 60.0, 59.0, faults_left=0, paused=1) == "timed out"

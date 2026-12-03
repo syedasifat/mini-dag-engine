@@ -25,6 +25,26 @@ TIMEOUT_S = 60.0
 TICK_S = 0.2
 
 
+def decide_end(
+    done: int,
+    total: int,
+    now: float,
+    last_event: float,
+    faults_left: int,
+    paused: int,
+    stall_s: float = STALL_S,
+    timeout_s: float = TIMEOUT_S,
+) -> str | None:
+    """Return how the run ends, or None while it goes on."""
+    if done == total:
+        return "done"
+    if not faults_left and not paused and now - last_event >= stall_s:
+        return "stalled"
+    if now >= timeout_s:
+        return "timed out"
+    return None
+
+
 class Fleet:
     """Worker processes of one run."""
 
@@ -33,6 +53,7 @@ class Fleet:
         self.procs: dict[str, asyncio.subprocess.Process] = {}
         self.everyone: list[asyncio.subprocess.Process] = []
         self.paused: dict[str, float] = {}
+        self.caused: set[int] = set()
         self.counter = 0
 
     async def spawn(self, wait_ready: bool) -> None:
@@ -58,6 +79,18 @@ class Fleet:
             n for n, p in self.procs.items() if p.returncode is None and n not in self.paused
         )
 
+    def kill(self, name: str) -> None:
+        proc = self.procs.pop(name)
+        self.caused.add(proc.pid)
+        proc.kill()
+
+    def unexpected_exits(self) -> list[tuple[int, int]]:
+        return [
+            (p.pid, p.returncode)
+            for p in self.everyone
+            if p.returncode not in (0, None) and p.pid not in self.caused
+        ]
+
     async def stop_all(self) -> None:
         for name in list(self.paused):
             self.procs[name].send_signal(signal.SIGCONT)
@@ -70,6 +103,7 @@ class Fleet:
         except TimeoutError:
             for p in self.everyone:
                 if p.returncode is None:
+                    self.caused.add(p.pid)
                     p.kill()
             await asyncio.gather(*(p.wait() for p in self.everyone))
 
@@ -119,8 +153,7 @@ async def run_once(conn, dsn: str, sc: Scenario, fix_on: bool) -> RunResult:
             victim = await pick_worker(conn, run_id, fleet, rng)
             if victim is not None:
                 if fault.kind == "kill":
-                    fleet.procs[victim].kill()
-                    del fleet.procs[victim]
+                    fleet.kill(victim)
                     await fleet.spawn(wait_ready=False)
                 else:
                     fleet.procs[victim].send_signal(signal.SIGSTOP)
@@ -130,18 +163,16 @@ async def run_once(conn, dsn: str, sc: Scenario, fix_on: bool) -> RunResult:
         done = await conn.fetchval(
             "SELECT count(*) FROM tasks WHERE run_id = $1 AND state = 'done'", run_id
         )
-        if done == total:
-            end = "done"
-            break
         if done > last_done:
             last_done, last_event = done, now
-        if not faults and not fleet.paused and now - last_event >= STALL_S:
-            end = "stalled"
-            break
-        if now >= TIMEOUT_S:
+        decided = decide_end(done, total, now, last_event, len(faults), len(fleet.paused))
+        if decided:
+            end = decided
             break
     seconds = time.monotonic() - t0
     await fleet.stop_all()
+    for pid, code in fleet.unexpected_exits():
+        print(f"  WARNING: worker process {pid} exited with code {code}", flush=True)
     after = await rows_read(conn)
     a = await audit(conn, run_id, dag)
     queries = await conn.fetchval("SELECT coalesce(sum(queries), 0) FROM worker_stats")

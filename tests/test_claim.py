@@ -15,7 +15,7 @@ async def test_sixteen_workers_race_for_one_task(conn, settings, fix, winners):
     workers = [
         Worker(
             settings(worker_name=f"w{i}", fix_atomic_claim=fix),
-            Hooks(after_claim_select=barrier.wait),
+            Hooks(after_claim_select=barrier.wait, before_atomic_claim=barrier.wait),
         )
         for i in range(16)
     ]

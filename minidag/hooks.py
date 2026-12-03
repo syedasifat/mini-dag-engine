@@ -11,6 +11,7 @@ class SimulatedCrash(Exception):
 
 @dataclass(frozen=True)
 class Hooks:
+    before_atomic_claim: Hook | None = None
     after_claim_select: Hook | None = None
     between_counter_read_write: Hook | None = None
     between_done_and_decrement: Hook | None = None

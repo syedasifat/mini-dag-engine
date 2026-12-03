@@ -71,6 +71,13 @@ async def sweep_expired(conn: asyncpg.Connection, notify: bool) -> int:
     return count
 
 
+LOCK_CHILDREN = """
+SELECT c.task_id FROM tasks c
+JOIN edges e ON e.run_id = c.run_id AND e.child = c.task_id
+WHERE e.run_id = $1 AND e.parent = $2
+ORDER BY c.task_id FOR UPDATE OF c
+"""
+
 DECREMENT = """
 UPDATE tasks c SET remaining_parents = c.remaining_parents - 1,
        state = CASE WHEN c.remaining_parents = 1 THEN 'ready' ELSE c.state END,
@@ -108,6 +115,7 @@ async def complete_and_promote(
             return None
         if between:
             await between()
+        await conn.execute(LOCK_CHILDREN, claim.run_id, claim.task_id)
         children = await conn.fetch(DECREMENT, claim.run_id, claim.task_id)
         if notify and any(c["state"] == "ready" for c in children):
             await conn.execute(NOTIFY)

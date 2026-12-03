@@ -14,8 +14,9 @@ async def test_two_parents_finish_together(conn, settings, fix, join_state):
     await submit(conn, fan_in(groups=1, width=2, seed=1), notify=False)
     barrier = asyncio.Barrier(2)
     s = settings(fix_atomic_claim=True, fix_fencing=True, fix_fanin_counter=fix, task_ms=1)
-    a = Worker(replace(s, worker_name="a"), Hooks(between_counter_read_write=barrier.wait))
-    b = Worker(replace(s, worker_name="b"), Hooks(between_counter_read_write=barrier.wait))
+    hooks = Hooks(between_counter_read_write=barrier.wait, between_done_and_decrement=barrier.wait)
+    a = Worker(replace(s, worker_name="a"), hooks)
+    b = Worker(replace(s, worker_name="b"), hooks)
     for w in (a, b):
         await w.start()
     await asyncio.wait_for(asyncio.gather(a.run_one(), b.run_one()), 10)
