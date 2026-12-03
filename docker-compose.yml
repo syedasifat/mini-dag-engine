@@ -1,0 +1,15 @@
+name: minidag
+services:
+  pg:
+    image: postgres:16
+    ports:
+      - "60432:5432"
+    environment:
+      POSTGRES_USER: minidag
+      POSTGRES_PASSWORD: minidag
+      POSTGRES_DB: minidag
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U minidag"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
