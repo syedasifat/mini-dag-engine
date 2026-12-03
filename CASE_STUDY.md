@@ -69,7 +69,7 @@ RETURNING run_id, task_id, fence
 I rejected `SELECT ... FOR UPDATE` without `SKIP LOCKED`, because all workers then queue on the oldest ready row.
 I rejected advisory locks, because the lock is not tied to the row and a leaked lock blocks the task.
 
-**Result** (scenario 1: 16 workers, 2,002 tasks). Overlapping executions: **3,307 with the fix off, 0 with the fix on**. Executions for each task: 2.05 off, 1.00 on.
+**Result** (scenario 1: 16 workers, 2,002 tasks). Overlapping executions: **3,583 with the fix off, 0 with the fix on**. Executions for each task: 2.15 off, 1.00 on.
 
 **Test.** Sixteen workers meet at an `asyncio.Barrier` between the `SELECT` and the `UPDATE` and claim one task. With the fix off, 16 workers win. With the fix on, one wins.
 
@@ -96,9 +96,9 @@ WHERE state = 'running' AND lease_until < clock_timestamp()
 
 There is no separate scheduler process. An idle worker also wakes at least every `lease_ms / 2`, so an expired lease does not wait for the longer fallback poll.
 
-**Result** (scenario 2: 8 workers, 500 tasks, one `SIGKILL` every 0.5 s for 4 s). With the fix off, the run ends `stalled` with **235 tasks stuck**. With the fix on, **0 tasks are stuck** and the run ends `done`.
+**Result** (scenario 2: 8 workers, 500 tasks, one `SIGKILL` every 0.5 s for 4 s). With the fix off, the run ends `stalled` with **272 tasks stuck**. With the fix on, **0 tasks are stuck** and the run ends `done`.
 Executions for each task are 1.01 in the "on" row. This is at-least-once execution: the tasks of the dead workers ran again.
-The run takes 5.3 s with the fix on. The fix off row stops at 1.2 s because the run stalls.
+The table has no DAG latency for this scenario. The fix off run stalls, so its latency measures nothing.
 
 **Test.** A worker crashes after the claim (`crash_at`). Another worker runs after the lease expires. The task is `running` with the fix off and `done` with the fix on.
 
@@ -128,12 +128,14 @@ The lease and the fence are two switches, so the runner can show that a lease al
 The fence does nothing without the lease, because no other worker can take the task.
 
 **Result** (scenario 3: 8 workers, 500 tasks, five `SIGSTOP` pauses of 2.5 s). Stale completions accepted: **3 with the fix off, 0 with the fix on**.
-Overlapping executions are **4 off and 3 on**. This is the limit of the fix, and the next section says it again.
+Overlapping executions are **3 off and 2 on**. This is the limit of the fix, and the next section says it again.
+Wrong values are 0 in both rows. The tasks are idempotent, so a stale completion writes the same value. The harm of a stale completion is the extra side effect inside the task, and a possible early start of a child (the second decrement).
 
 **What the fence does not do.** The fence stops a stale write to the tables. It does not stop the paused worker from running the task again. The overlap is still there, and the stale side effect inside the task still happens.
 If the task calls another system, that call must be idempotent, or it must carry the fence and let the other system reject the old value.
 
 **Test.** A "zombie" worker claims a task. The test expires the lease. A live worker runs the task. The zombie then completes. The completion is accepted with the fix off (and the child counter goes to -1). It is rejected with the fix on (and the counter stays 0).
+The test runs with and without the fan-in switch. With the fence on, the row of the task and the child counter stay as the live worker left them in both variants.
 A second test checks that a heartbeat with an old fence changes no row and makes the worker write `lost_lease`.
 
 ## Problem 4: a fan-in task never starts
@@ -168,16 +170,17 @@ I rejected "count the done parents in a query at completion". Under `READ COMMIT
 A crash between the two statements rolls both back. The task stays `running`, the counters stay as they were, and the lease gives the task to another worker.
 
 **Result** (scenario 4: 60 joins with 16 parents each, 16 workers). With the fix off, the run ends `stalled` with **60 tasks stuck**: every join. With the fix on, **0 tasks are stuck**.
-Wrong-order starts are 0 in both rows.
+Executions for each task are 0.94 with the fix off (the joins never ran) and 1.00 with the fix on.
 
 **Test.** Two parents of one join meet at a barrier between the read and the write. With the fix off, the join stays `pending` with `remaining_parents = 1`. With the fix on, it is `ready` with 0.
 A second test raises an error between the done transition and the decrement, and checks that nothing changed.
+The completion locks the child rows in a fixed order (`ORDER BY task_id FOR UPDATE`) before the decrement, so two completions that share children cannot wait on each other in a cycle.
 
 ## Problem 5: the claim scans the whole table
 
 **Symptom.** The claim gets slower as old runs pile up in `tasks`. A ready task waits for the next poll.
 
-**Cause.** The claim filters on `state = 'ready'`, and nothing indexes the state. Each poll reads every row, old runs included.
+**Cause.** The claim filters on `state = 'ready'`, and nothing indexes the state. Each claim reads every row, old runs included. The lease sweep filters on `state = 'running'` and has the same problem.
 
 **Detect.** Read the table statistics and the plan:
 
@@ -189,7 +192,7 @@ EXPLAIN SELECT run_id, task_id FROM tasks
 WHERE state = 'ready' ORDER BY ready_at, task_id LIMIT 1;
 ```
 
-A high `seq_tup_read` that grows with each claim, and a `Seq Scan` in the plan, are the signs. The runner reads the statistics after the workers exit, because a backend writes its statistics when it exits.
+A high `seq_tup_read` that grows with each claim, and a `Seq Scan` in the plan, are the signs. A backend flushes its statistics when it goes idle (after a short delay) and when it exits. The runner reads them after all workers exit, and it forces a flush in its own session first.
 
 **Fix.** A partial index holds only the ready rows, so its size follows the number of ready tasks, not the table size. A second partial index covers the lease sweep.
 
@@ -198,30 +201,33 @@ CREATE INDEX tasks_ready_idx ON tasks (ready_at) WHERE state = 'ready';
 CREATE INDEX tasks_lease_idx ON tasks (lease_until) WHERE state = 'running';
 ```
 
-The transaction that makes a task ready runs `pg_notify('task_ready', '')`. Idle workers `LISTEN` and wake at once. They keep a fallback poll every `fallback_poll_ms`.
+The same switch adds a wake-up. The transaction that makes a task ready runs `pg_notify('task_ready', '')`. Idle workers `LISTEN` and wake at once. They keep a fallback poll every `fallback_poll_ms`.
 PostgreSQL delivers a notification only when the sending transaction commits. So a woken worker always sees the ready row.
 
 **Result** (scenario 5: a chain of 100 tasks, 4 workers, 2,000,000 old `done` rows).
 
 | Measure | Fix off | Fix on |
 |---|---|---|
-| DAG latency | 13.9 s | 0.8 s |
-| Hop latency p50 (ready to claim) | 109.4 ms | 0.7 ms |
-| Rows read for each task | 4,760,408 | 32 |
+| DAG latency | 14.1 s | 0.7 s |
+| Hop latency p50 (ready to claim) | 105.9 ms | 0.5 ms |
+| Rows read for each task | 4,760,558 | 53 |
 
-The DAG is about 17 times faster. Each task reads about 150,000 times fewer rows.
+The DAG is about 20 times faster. Each task reads about 90,000 times fewer rows.
+
+This scenario credits the gain to the **partial indexes**, not to the wake-up. In a chain, the worker that finishes a task claims the next task at once, so no worker waits for a notification. The scenario cannot measure `LISTEN`/`NOTIFY`. The test below proves the wake-up.
+The rows-read measure counts the rows that the claim and the lease sweep scan; both scan the whole table without the indexes.
 
 **What the notification does not do.** NOTIFY is a wake-up hint, not a durable queue. It wakes every listening worker, so all idle workers race for the row. `SKIP LOCKED` makes that race cheap: the losers skip the locked row and find nothing.
 A worker that misses a notification (for example, during a reconnect) finds the task at the next fallback poll. The table stays the source of truth.
 
-**Test.** The planner uses `tasks_ready_idx` for the claim on a table with 20,000 old rows. An idle worker with the fix on claims a new task within 0.2 s, with a poll interval of 2 s. A worker that gets no notification claims the task at the fallback poll.
+**Test.** The planner uses `tasks_ready_idx` for the claim on a table with 20,000 old rows. An idle worker with the fix on claims a new task within 0.2 s, with a poll interval of 2 s. With the fix off, the same worker waits at least 1.5 s. A worker that gets no notification claims the task at the fallback poll.
 
 ## What I measured and what I did not
 
 - The audit proves overlap, stale accepted writes, stuck tasks, and wrong values on the runs listed above. It does not prove that no race exists in other runs.
 - The scenarios use fixed fault times and a fixed random seed, so a run repeats. The exact counts still change a little, because the worker and the database run on real clocks.
 - At-least-once execution is the contract. The audit counts a second run of a task as an overlap only when the two runs overlap in time.
-- Scenario 5 uses 2,000,000 old rows. With 200,000 rows, the chain workers claim the next task right after they finish a task, so the hop is one table scan (about 17 ms) and not a wait for a poll.
+- Scenario 5 uses 2,000,000 old rows. The chain workers claim the next task right after they finish a task, so the hop is one table scan and not a wait for a poll. A smaller table gives a smaller hop.
 - The query counter counts the work and heartbeat connections of workers that stop with `SIGTERM`. A killed worker writes no count.
 
 ## Next steps (not part of this repository)
