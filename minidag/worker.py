@@ -1,6 +1,7 @@
 import asyncio
 import time
 from dataclasses import dataclass
+from datetime import datetime
 
 import asyncpg
 
@@ -60,6 +61,7 @@ class Worker:
         self.hb: asyncpg.Connection
         self.audit: asyncpg.Connection
         self.listen: asyncpg.Connection | None = None
+        self.last_finished_at: datetime | None = None
         self._wake = asyncio.Event()
         self._last_sweep = float("-inf")
         self._atomic_sql = ATOMIC_CLAIM.format(lease=_lease_set(2) if settings.fix_lease else "")
@@ -121,7 +123,7 @@ class Worker:
     async def complete(self, claim: Claim, value: int) -> bool:
         fenced = self.s.fix_fencing
         if self.s.fix_fanin_counter:
-            return await complete_and_promote(
+            self.last_finished_at = await complete_and_promote(
                 self.work,
                 claim,
                 value,
@@ -129,16 +131,18 @@ class Worker:
                 notify=self.s.fix_ready_index,
                 between=self.hooks.between_done_and_decrement,
             )
-        status = await self.work.execute(
+            return self.last_finished_at is not None
+        self.last_finished_at = await self.work.fetchval(
             "UPDATE tasks SET state = 'done', value = $3, finished_at = clock_timestamp() "
             "WHERE run_id = $1 AND task_id = $2"
-            + (" AND state = 'running' AND fence = $4" if fenced else ""),
+            + (" AND state = 'running' AND fence = $4" if fenced else "")
+            + " RETURNING finished_at",
             claim.run_id,
             claim.task_id,
             value,
             *((claim.fence,) if fenced else ()),
         )
-        if status != "UPDATE 1":
+        if self.last_finished_at is None:
             return False
         children = await self.work.fetch(
             "SELECT child FROM edges WHERE run_id = $1 AND parent = $2",
@@ -221,10 +225,13 @@ class Worker:
             if beat:
                 beat.cancel()
                 await asyncio.gather(beat, return_exceptions=True)
+        ended = self.last_finished_at if outcome == "accepted" else None
         await self.audit.execute(
-            "UPDATE executions SET ended_at = clock_timestamp(), outcome = $2 WHERE id = $1",
+            "UPDATE executions SET ended_at = coalesce($3, clock_timestamp()), outcome = $2 "
+            "WHERE id = $1",
             exec_id,
             outcome,
+            ended,
         )
         return True
 
@@ -234,6 +241,8 @@ class Worker:
             timeout, wake = self.s.fallback_poll_ms / 1000, self._wake
         else:
             timeout, wake = self.s.poll_ms / 1000, None
+        if self.s.fix_lease:
+            timeout = min(timeout, self.s.lease_ms / 2000)
         waits = [asyncio.create_task(stop.wait())]
         if wake is not None:
             waits.append(asyncio.create_task(wake.wait()))

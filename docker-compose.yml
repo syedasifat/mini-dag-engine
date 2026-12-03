@@ -13,3 +13,17 @@ services:
       interval: 3s
       timeout: 3s
       retries: 20
+
+  bench:
+    build:
+      context: .
+      dockerfile: Dockerfile.bench
+    profiles: ["bench"]
+    depends_on:
+      pg:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://minidag:minidag@pg:5432/minidag
+      BENCH_ONLY: ${BENCH_ONLY:-}
+    volumes:
+      - .:/app

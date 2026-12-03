@@ -36,3 +36,27 @@ async def test_heartbeat_keeps_the_lease_of_a_slow_task(conn, settings):
     assert await runner is True
     await w.close()
     assert state == "running" and expired is False
+
+
+async def test_idle_worker_sweeps_an_expired_lease_without_a_notification(conn, settings):
+    s = settings(
+        fix_atomic_claim=True,
+        fix_lease=True,
+        fix_ready_index=True,
+        lease_ms=200,
+        heartbeat_ms=50,
+        fallback_poll_ms=5000,
+        task_ms=1,
+    )
+    await submit(conn, chain(1, seed=1), notify=False)
+    await crash_one(replace(s, fix_ready_index=False), "after_claim")
+    live = Worker(replace(s, worker_name="live"))
+    await live.start()
+    stop = asyncio.Event()
+    runner = asyncio.create_task(live.run(stop))
+    await asyncio.sleep(0.8)
+    state = await conn.fetchval("SELECT state FROM tasks WHERE task_id = 'c0000'")
+    stop.set()
+    await runner
+    await live.close()
+    assert state == "done"

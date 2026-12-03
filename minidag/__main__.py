@@ -8,6 +8,7 @@ from minidag.worker import Worker
 async def main() -> None:
     worker = Worker(Settings.from_env())
     await worker.start()
+    print("ready", flush=True)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     loop.add_signal_handler(signal.SIGTERM, stop.set)

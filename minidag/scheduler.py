@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import Any
 
 import asyncpg
@@ -87,23 +88,27 @@ async def complete_and_promote(
     fencing: bool,
     notify: bool,
     between: Callable[[], Awaitable[None]] | None = None,
-) -> bool:
-    """Mark the task done and decrement every child counter in one transaction."""
+) -> datetime | None:
+    """Mark the task done and decrement every child counter in one transaction.
+
+    Returns the database time of the done transition, or None when the fence rejected it.
+    """
     async with conn.transaction():
-        status = await conn.execute(
+        finished = await conn.fetchval(
             "UPDATE tasks SET state = 'done', value = $3, finished_at = clock_timestamp() "
             "WHERE run_id = $1 AND task_id = $2"
-            + (" AND state = 'running' AND fence = $4" if fencing else ""),
+            + (" AND state = 'running' AND fence = $4" if fencing else "")
+            + " RETURNING finished_at",
             claim.run_id,
             claim.task_id,
             value,
             *((claim.fence,) if fencing else ()),
         )
-        if status != "UPDATE 1":
-            return False
+        if finished is None:
+            return None
         if between:
             await between()
         children = await conn.fetch(DECREMENT, claim.run_id, claim.task_id)
         if notify and any(c["state"] == "ready" for c in children):
             await conn.execute(NOTIFY)
-    return True
+    return finished
