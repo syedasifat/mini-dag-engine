@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import asyncpg
 
 from minidag.hooks import Hooks, SimulatedCrash
-from minidag.scheduler import complete_and_promote, sweep_expired
+from minidag.scheduler import NOTIFY, complete_and_promote, sweep_expired
 from minidag.settings import Settings
 
 CLAIM_SELECT = (
@@ -59,6 +59,8 @@ class Worker:
         self.work: asyncpg.Connection
         self.hb: asyncpg.Connection
         self.audit: asyncpg.Connection
+        self.listen: asyncpg.Connection | None = None
+        self._wake = asyncio.Event()
         self._last_sweep = float("-inf")
         self._atomic_sql = ATOMIC_CLAIM.format(lease=_lease_set(2) if settings.fix_lease else "")
         self._plain_sql = PLAIN_CLAIM.format(lease=_lease_set(4) if settings.fix_lease else "")
@@ -69,12 +71,18 @@ class Worker:
     def _count(self, _record) -> None:
         self.queries += 1
 
+    def _on_notify(self, *_args) -> None:
+        self._wake.set()
+
     async def start(self) -> None:
         self.work = await asyncpg.connect(self.s.dsn)
         self.hb = await asyncpg.connect(self.s.dsn)
         self.audit = await asyncpg.connect(self.s.dsn)
         self.work.add_query_logger(self._count)
         self.hb.add_query_logger(self._count)
+        if self.s.fix_ready_index:
+            self.listen = await asyncpg.connect(self.s.dsn)
+            await self.listen.add_listener("task_ready", self._on_notify)
 
     async def close(self) -> None:
         await self.audit.execute(
@@ -86,8 +94,9 @@ class Worker:
 
     async def abandon(self) -> None:
         """Close the connections without writing stats, as a dead process would."""
-        for c in (self.work, self.hb, self.audit):
-            await c.close()
+        for c in (self.work, self.hb, self.audit, self.listen):
+            if c is not None:
+                await c.close()
 
     async def claim(self) -> Claim | None:
         w = self.s.worker_name
@@ -155,6 +164,8 @@ class Worker:
                 child["child"],
                 n - 1,
             )
+            if n - 1 == 0 and self.s.fix_ready_index:
+                await self.work.execute(NOTIFY)
         return True
 
     async def _sweep_if_due(self) -> None:
@@ -217,10 +228,24 @@ class Worker:
         )
         return True
 
+    async def _idle(self, stop: asyncio.Event) -> None:
+        """Wait for a wake-up hint, the stop signal, or the poll timeout."""
+        if self.s.fix_ready_index:
+            timeout, wake = self.s.fallback_poll_ms / 1000, self._wake
+        else:
+            timeout, wake = self.s.poll_ms / 1000, None
+        waits = [asyncio.create_task(stop.wait())]
+        if wake is not None:
+            waits.append(asyncio.create_task(wake.wait()))
+        try:
+            await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in waits:
+                t.cancel()
+            await asyncio.gather(*waits, return_exceptions=True)
+
     async def run(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
+            self._wake.clear()
             if not await self.run_one():
-                try:
-                    await asyncio.wait_for(stop.wait(), self.s.poll_ms / 1000)
-                except TimeoutError:
-                    pass
+                await self._idle(stop)
