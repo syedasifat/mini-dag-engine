@@ -1,3 +1,6 @@
+from collections.abc import Awaitable, Callable
+from typing import Any
+
 import asyncpg
 
 from minidag.dag import Dag
@@ -65,3 +68,42 @@ async def sweep_expired(conn: asyncpg.Connection, notify: bool) -> int:
         if notify and count > 0:
             await conn.execute(NOTIFY)
     return count
+
+
+DECREMENT = """
+UPDATE tasks c SET remaining_parents = c.remaining_parents - 1,
+       state = CASE WHEN c.remaining_parents = 1 THEN 'ready' ELSE c.state END,
+       ready_at = CASE WHEN c.remaining_parents = 1 THEN clock_timestamp() ELSE c.ready_at END
+FROM edges e
+WHERE e.run_id = $1 AND e.parent = $2 AND c.run_id = e.run_id AND c.task_id = e.child
+RETURNING c.state
+"""
+
+
+async def complete_and_promote(
+    conn: asyncpg.Connection,
+    claim: Any,
+    value: int,
+    fencing: bool,
+    notify: bool,
+    between: Callable[[], Awaitable[None]] | None = None,
+) -> bool:
+    """Mark the task done and decrement every child counter in one transaction."""
+    async with conn.transaction():
+        status = await conn.execute(
+            "UPDATE tasks SET state = 'done', value = $3, finished_at = clock_timestamp() "
+            "WHERE run_id = $1 AND task_id = $2"
+            + (" AND state = 'running' AND fence = $4" if fencing else ""),
+            claim.run_id,
+            claim.task_id,
+            value,
+            *((claim.fence,) if fencing else ()),
+        )
+        if status != "UPDATE 1":
+            return False
+        if between:
+            await between()
+        children = await conn.fetch(DECREMENT, claim.run_id, claim.task_id)
+        if notify and any(c["state"] == "ready" for c in children):
+            await conn.execute(NOTIFY)
+    return True

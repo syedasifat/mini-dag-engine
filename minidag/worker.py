@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import asyncpg
 
 from minidag.hooks import Hooks, SimulatedCrash
-from minidag.scheduler import sweep_expired
+from minidag.scheduler import complete_and_promote, sweep_expired
 from minidag.settings import Settings
 
 CLAIM_SELECT = (
@@ -111,6 +111,15 @@ class Worker:
 
     async def complete(self, claim: Claim, value: int) -> bool:
         fenced = self.s.fix_fencing
+        if self.s.fix_fanin_counter:
+            return await complete_and_promote(
+                self.work,
+                claim,
+                value,
+                fencing=fenced,
+                notify=self.s.fix_ready_index,
+                between=self.hooks.between_done_and_decrement,
+            )
         status = await self.work.execute(
             "UPDATE tasks SET state = 'done', value = $3, finished_at = clock_timestamp() "
             "WHERE run_id = $1 AND task_id = $2"
