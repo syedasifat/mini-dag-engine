@@ -19,6 +19,14 @@ FROM tasks t WHERE t.run_id = $1 AND t.task_id = $2
 """
 
 
+ATOMIC_CLAIM = f"""
+UPDATE tasks SET state = 'running', owner = $1, fence = fence + 1,
+       attempts = attempts + 1, started_at = clock_timestamp()
+WHERE (run_id, task_id) = ({CLAIM_SELECT} FOR UPDATE SKIP LOCKED)
+RETURNING run_id, task_id, fence
+"""
+
+
 @dataclass(frozen=True)
 class Claim:
     run_id: int
@@ -57,6 +65,9 @@ class Worker:
 
     async def claim(self) -> Claim | None:
         w = self.s.worker_name
+        if self.s.fix_atomic_claim:
+            won = await self.work.fetchrow(ATOMIC_CLAIM, w)
+            return Claim(won["run_id"], won["task_id"], won["fence"]) if won else None
         row = await self.work.fetchrow(CLAIM_SELECT)
         if row is None:
             return None
