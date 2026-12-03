@@ -50,3 +50,18 @@ async def load_old_rows(conn: asyncpg.Connection, n: int) -> None:
             run_id,
             n,
         )
+
+
+async def sweep_expired(conn: asyncpg.Connection, notify: bool) -> int:
+    async with conn.transaction():
+        status = await conn.execute(
+            """
+            UPDATE tasks SET state = 'ready', owner = NULL, lease_until = NULL,
+                   ready_at = clock_timestamp()
+            WHERE state = 'running' AND lease_until < clock_timestamp()
+            """
+        )
+        count = int(status.split()[-1])
+        if notify and count > 0:
+            await conn.execute(NOTIFY)
+    return count

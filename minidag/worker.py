@@ -1,9 +1,11 @@
 import asyncio
+import time
 from dataclasses import dataclass
 
 import asyncpg
 
 from minidag.hooks import Hooks, SimulatedCrash
+from minidag.scheduler import sweep_expired
 from minidag.settings import Settings
 
 CLAIM_SELECT = (
@@ -19,11 +21,26 @@ FROM tasks t WHERE t.run_id = $1 AND t.task_id = $2
 """
 
 
+def _lease_set(n: int) -> str:
+    return f", lease_until = clock_timestamp() + ${n} * interval '1 millisecond'"
+
+
 ATOMIC_CLAIM = f"""
 UPDATE tasks SET state = 'running', owner = $1, fence = fence + 1,
-       attempts = attempts + 1, started_at = clock_timestamp()
+       attempts = attempts + 1, started_at = clock_timestamp(){{lease}}
 WHERE (run_id, task_id) = ({CLAIM_SELECT} FOR UPDATE SKIP LOCKED)
 RETURNING run_id, task_id, fence
+"""
+
+PLAIN_CLAIM = """
+UPDATE tasks SET state = 'running', owner = $1, fence = fence + 1,
+       attempts = attempts + 1, started_at = clock_timestamp(){lease}
+WHERE run_id = $2 AND task_id = $3 RETURNING fence
+"""
+
+HEARTBEAT = """
+UPDATE tasks SET lease_until = clock_timestamp() + $3 * interval '1 millisecond'
+WHERE run_id = $1 AND task_id = $2{fence}
 """
 
 
@@ -40,15 +57,24 @@ class Worker:
         self.hooks = hooks or Hooks()
         self.queries = 0
         self.work: asyncpg.Connection
+        self.hb: asyncpg.Connection
         self.audit: asyncpg.Connection
+        self._last_sweep = float("-inf")
+        self._atomic_sql = ATOMIC_CLAIM.format(lease=_lease_set(2) if settings.fix_lease else "")
+        self._plain_sql = PLAIN_CLAIM.format(lease=_lease_set(4) if settings.fix_lease else "")
+        self._hb_sql = HEARTBEAT.format(fence=" AND state = 'running' AND fence = $4")
+        if not settings.fix_fencing:
+            self._hb_sql = HEARTBEAT.format(fence="")
 
     def _count(self, _record) -> None:
         self.queries += 1
 
     async def start(self) -> None:
         self.work = await asyncpg.connect(self.s.dsn)
+        self.hb = await asyncpg.connect(self.s.dsn)
         self.audit = await asyncpg.connect(self.s.dsn)
         self.work.add_query_logger(self._count)
+        self.hb.add_query_logger(self._count)
 
     async def close(self) -> None:
         await self.audit.execute(
@@ -60,13 +86,14 @@ class Worker:
 
     async def abandon(self) -> None:
         """Close the connections without writing stats, as a dead process would."""
-        for c in (self.work, self.audit):
+        for c in (self.work, self.hb, self.audit):
             await c.close()
 
     async def claim(self) -> Claim | None:
         w = self.s.worker_name
+        lease = (self.s.lease_ms,) if self.s.fix_lease else ()
         if self.s.fix_atomic_claim:
-            won = await self.work.fetchrow(ATOMIC_CLAIM, w)
+            won = await self.work.fetchrow(self._atomic_sql, w, *lease)
             return Claim(won["run_id"], won["task_id"], won["fence"]) if won else None
         row = await self.work.fetchrow(CLAIM_SELECT)
         if row is None:
@@ -74,26 +101,24 @@ class Worker:
         if self.hooks.after_claim_select:
             await self.hooks.after_claim_select()
         fence = await self.work.fetchval(
-            """
-            UPDATE tasks SET state = 'running', owner = $3, fence = fence + 1,
-                   attempts = attempts + 1, started_at = clock_timestamp()
-            WHERE run_id = $1 AND task_id = $2 RETURNING fence
-            """,
+            self._plain_sql,
+            w,
             row["run_id"],
             row["task_id"],
-            w,
+            *lease,
         )
         return Claim(row["run_id"], row["task_id"], fence)
 
     async def complete(self, claim: Claim, value: int) -> bool:
+        fenced = self.s.fix_fencing
         status = await self.work.execute(
-            """
-            UPDATE tasks SET state = 'done', value = $3, finished_at = clock_timestamp()
-            WHERE run_id = $1 AND task_id = $2
-            """,
+            "UPDATE tasks SET state = 'done', value = $3, finished_at = clock_timestamp() "
+            "WHERE run_id = $1 AND task_id = $2"
+            + (" AND state = 'running' AND fence = $4" if fenced else ""),
             claim.run_id,
             claim.task_id,
             value,
+            *((claim.fence,) if fenced else ()),
         )
         if status != "UPDATE 1":
             return False
@@ -123,7 +148,26 @@ class Worker:
             )
         return True
 
+    async def _sweep_if_due(self) -> None:
+        now = time.monotonic()
+        if now - self._last_sweep >= self.s.lease_ms / 2000:
+            self._last_sweep = now
+            await sweep_expired(self.work, notify=self.s.fix_ready_index)
+
+    async def _heartbeat(self, claim: Claim, work: asyncio.Task, lost: asyncio.Event) -> None:
+        args = [claim.run_id, claim.task_id, self.s.lease_ms]
+        if self.s.fix_fencing:
+            args.append(claim.fence)
+        while True:
+            await asyncio.sleep(self.s.heartbeat_ms / 1000)
+            if await self.hb.execute(self._hb_sql, *args) != "UPDATE 1":
+                lost.set()
+                work.cancel()
+                return
+
     async def run_one(self) -> bool:
+        if self.s.fix_lease:
+            await self._sweep_if_due()
         claim = await self.claim()
         if claim is None:
             return False
@@ -138,12 +182,29 @@ class Worker:
         if self.hooks.crash_at == "after_claim":
             raise SimulatedCrash
         value = await self.work.fetchval(VALUE_SQL, claim.run_id, claim.task_id)
-        await asyncio.sleep(self.s.task_ms / 1000)
-        accepted = await self.complete(claim, value)
+        outcome = "lost_lease"
+        work = asyncio.create_task(asyncio.sleep(self.s.task_ms / 1000))
+        lost = asyncio.Event()
+        beat = None
+        if self.s.fix_lease:
+            beat = asyncio.create_task(self._heartbeat(claim, work, lost))
+        try:
+            try:
+                await work
+            except asyncio.CancelledError:
+                if not lost.is_set():
+                    raise
+            if not lost.is_set():
+                accepted = await self.complete(claim, value)
+                outcome = "accepted" if accepted else "rejected"
+        finally:
+            if beat:
+                beat.cancel()
+                await asyncio.gather(beat, return_exceptions=True)
         await self.audit.execute(
             "UPDATE executions SET ended_at = clock_timestamp(), outcome = $2 WHERE id = $1",
             exec_id,
-            "accepted" if accepted else "rejected",
+            outcome,
         )
         return True
 
